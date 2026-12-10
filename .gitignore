@@ -7,3 +7,5 @@ utils/media/*
 !utils/media/outputs
 utils/media/outputs/*
 !utils/media/outputs/.gitkeep
+/skills
+.DS_Store

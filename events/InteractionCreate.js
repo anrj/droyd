@@ -3,6 +3,18 @@ const { Events, MessageFlags } = require('discord.js');
 module.exports = {
 	name: Events.InteractionCreate,
 	async execute(interaction) {
+		if (interaction.isAutocomplete()) {
+			const command = interaction.client.commands.get(interaction.commandName);
+			if (!command || typeof command.autocomplete !== 'function') return;
+			try {
+				await command.autocomplete(interaction);
+			}
+			catch (error) {
+				console.error(error);
+			}
+			return;
+		}
+
 		if (!interaction.isChatInputCommand() && !interaction.isMessageContextMenuCommand()) return;
 
 		const command = interaction.client.commands.get(interaction.commandName);
