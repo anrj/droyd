@@ -1,5 +1,6 @@
 const { Events } = require('discord.js');
 const { getMetadata } = require('../utils/build');
+const { startDailyScheduler } = require('../utils/georgiancryptic');
 
 module.exports = {
 	name: Events.ClientReady,
@@ -9,5 +10,6 @@ module.exports = {
 		getMetadata().catch((err) => {
 			console.error('[BUILD METADATA PREWARM]', err.message);
 		});
+		startDailyScheduler(client);
 	},
 };
