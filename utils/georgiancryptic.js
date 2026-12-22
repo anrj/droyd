@@ -571,7 +571,7 @@ function buildPuzzleEmbed(puzzleState, scopeKey) {
 	const dateLabel = formatGeorgianDate(puzzleState.day || puzzle.date);
 	const author = puzzle.sender_nickname || puzzle.author || 'ბეკეკა';
 
-	const description = `### «${escapeMarkdown(puzzle.clue)}»\n\n${formatPublicBoxes(puzzle)}${solvers.length > 0 ? '\n\u200B' : ''}`;
+	const description = `### «${escapeMarkdown(puzzle.clue)}»\n\n${formatPublicBoxes(puzzle)}${solvers.length > 0 ? '\n\u2800' : ''}`;
 
 	const embed = new EmbedBuilder()
 		.setColor(EMBED_COLOR)

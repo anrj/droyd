@@ -75,6 +75,7 @@ jobs:
             CONTAINER_NAME="droyd"
             CONFIG_PATH="${VM_CONFIG_PATH:-$HOME/droyd/config.json}"
             CACHE_VOLUME="droyd-build-cache"
+            DATA_VOLUME="droyd-data"
 
             if [ ! -f "$CONFIG_PATH" ]; then
               echo "ERROR: config.json not found at $CONFIG_PATH"
@@ -102,6 +103,7 @@ jobs:
               --restart unless-stopped \
               -v "$CONFIG_PATH:/app/config.json:ro" \
               -v "$CACHE_VOLUME:/app/utils/media/outputs/build-cache" \
+              -v "$DATA_VOLUME:/app/data" \
               "$IMAGE"
 
             if [ -n "$OLD_IMAGE_ID" ] && [ "$OLD_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then

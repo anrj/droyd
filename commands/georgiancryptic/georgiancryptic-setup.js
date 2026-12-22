@@ -124,28 +124,32 @@ module.exports = {
 
 		if (action === 'channel' && interaction.isChannelSelectMenu()) {
 			await interaction.deferUpdate();
-			const channel = interaction.channels.first();
-			if (!channel) return;
+			const channelId = interaction.values[0];
+			if (!channelId) return;
 
 			const botMember = interaction.guild?.members?.me;
 			if (botMember) {
-				const perms = channel.permissionsFor(botMember);
-				if (!perms?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
-					await interaction.editReply(
-						await buildSetupPayload(
-							interaction.guildId,
-							`I need View Channel, Send Messages, and Embed Links permissions in ${channel}.`,
-						),
-					);
-					return;
+				const resolvedChannel = interaction.guild.channels.cache.get(channelId)
+					|| await interaction.guild.channels.fetch(channelId).catch(() => null);
+				if (resolvedChannel && typeof resolvedChannel.permissionsFor === 'function') {
+					const perms = resolvedChannel.permissionsFor(botMember);
+					if (!perms?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
+						await interaction.editReply(
+							await buildSetupPayload(
+								interaction.guildId,
+								`I need View Channel, Send Messages, and Embed Links permissions in <#${channelId}>.`,
+							),
+						);
+						return;
+					}
 				}
 			}
 
-			await setGuildChannel(interaction.guildId, channel.id);
+			await setGuildChannel(interaction.guildId, channelId);
 			await interaction.editReply(
 				await buildSetupPayload(
 					interaction.guildId,
-					`Daily Georgian Cryptic set to ${channel}. Run \`/georgiancryptic\` if you want today's now.`,
+					`Daily Georgian Cryptic set to <#${channelId}>. Use \`/georgiancryptic\` to post it manually anytime.`,
 				),
 			);
 			return;
