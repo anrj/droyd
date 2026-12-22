@@ -111,8 +111,9 @@ jobs:
             docker image prune -f
 
             sleep 6
-            if ! docker ps --filter "name=^/${CONTAINER_NAME}$" --filter "status=running" --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-              echo "ERROR: Container failed to stay running. Recent logs:"
+            STATUS="$(docker inspect --format='{{.State.Status}} {{.RestartCount}}' "$CONTAINER_NAME" 2>/dev/null || echo 'missing 1')"
+            if [ "$STATUS" != "running 0" ]; then
+              echo "ERROR: Container unhealthy ($STATUS). Recent logs:"
               docker logs --tail 50 "$CONTAINER_NAME" || true
               exit 1
             fi
