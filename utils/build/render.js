@@ -15,12 +15,23 @@ const {
 const { getMetadata, fetchBuild, pickRandomBuildTarget } = require('./wpa.js');
 
 sharp.cache({ memory: 25, files: 0, items: 25 });
+sharp.concurrency(1);
 
 const FONT_STACK = "'Noto Sans', 'Liberation Sans', 'SF Pro Text', 'Helvetica Neue', 'DejaVu Sans', sans-serif";
 const SCALE = 2;
 const CARD_CACHE_TTL_MS = 20 * 60 * 1000;
-const MAX_CARD_CACHE = 20;
+const MAX_CARD_CACHE = 50;
 const cardCache = new Map();
+const cardPromises = new Map();
+const iconDownloadPromises = new Map();
+const roundedMaskCache = new Map();
+let renderQueue = Promise.resolve();
+
+function withRenderSlot(fn) {
+	const next = renderQueue.then(fn, fn);
+	renderQueue = next.catch(() => {});
+	return next;
+}
 
 function getCachedCard(key) {
 	const entry = cardCache.get(key);
@@ -33,38 +44,60 @@ function getCachedCard(key) {
 }
 
 function setCachedCard(key, buffer) {
-	if (cardCache.size >= MAX_CARD_CACHE) {
+	if (cardCache.has(key)) {
+		cardCache.delete(key);
+	}
+	else if (cardCache.size >= MAX_CARD_CACHE) {
 		const oldestKey = cardCache.keys().next().value;
 		cardCache.delete(oldestKey);
 	}
 	cardCache.set(key, { createdAt: Date.now(), buffer });
 }
 
-async function downloadToPng(urls, destPath, maxDim = 128) {
-	for (const url of urls) {
-		try {
-			const res = await http.get(url, { responseType: 'arraybuffer' });
-			let img = sharp(Buffer.from(res.data));
-			const m = await img.metadata();
-			if (m.width > maxDim || m.height > maxDim) {
-				img = img.resize(maxDim, maxDim, { fit: 'inside' });
-			}
-			const buf = await img.png({ compressionLevel: 9 }).toBuffer();
-			fs.writeFileSync(destPath, buf);
-			return buf;
-		}
-		catch {
-			// continue to fallback URL
-		}
+async function readFileIfExists(filePath) {
+	try {
+		return await fs.promises.readFile(filePath);
 	}
-	return null;
+	catch (err) {
+		if (err.code === 'ENOENT') return null;
+		throw err;
+	}
+}
+
+function downloadToPng(urls, destPath, maxDim = 128) {
+	if (iconDownloadPromises.has(destPath)) {
+		return iconDownloadPromises.get(destPath);
+	}
+	const task = (async () => {
+		for (const url of urls) {
+			try {
+				const res = await http.get(url, { responseType: 'arraybuffer' });
+				let img = sharp(Buffer.from(res.data));
+				const m = await img.metadata();
+				if (m.width > maxDim || m.height > maxDim) {
+					img = img.resize(maxDim, maxDim, { fit: 'inside' });
+				}
+				const buf = await img.png({ compressionLevel: 3 }).toBuffer();
+				await fs.promises.writeFile(destPath, buf).catch(() => {});
+				return buf;
+			}
+			catch {
+				// continue to fallback URL
+			}
+		}
+		return null;
+	})();
+
+	iconDownloadPromises.set(destPath, task);
+	return task.finally(() => {
+		iconDownloadPromises.delete(destPath);
+	});
 }
 
 async function getRuneIconBuffer(meta, runeId) {
 	const localPath = path.join(RUNES_ASSETS_DIR, `${runeId}.png`);
-	if (fs.existsSync(localPath)) {
-		return fs.readFileSync(localPath);
-	}
+	const cached = await readFileIfExists(localPath);
+	if (cached) return cached;
 	const urls = [];
 	if (SHARD_ICON_URLS[runeId]) {
 		urls.push(SHARD_ICON_URLS[runeId]);
@@ -79,9 +112,8 @@ async function getRuneIconBuffer(meta, runeId) {
 
 async function getItemIconBuffer(meta, itemId) {
 	const localPath = path.join(ITEM_CACHE_DIR, `${itemId}.png`);
-	if (fs.existsSync(localPath)) {
-		return fs.readFileSync(localPath);
-	}
+	const cached = await readFileIfExists(localPath);
+	if (cached) return cached;
 	const patchVer = `${meta.patch.major}.${meta.patch.patch}.1`;
 	const urls = [
 		`${COACHLESS_CDN}/static-files/${meta.ddVersion}/${meta.ddVersion}/img/item/${itemId}.webp`,
@@ -93,9 +125,8 @@ async function getItemIconBuffer(meta, itemId) {
 
 async function getSpellIconBuffer(meta, spellId) {
 	const localPath = path.join(SPELL_CACHE_DIR, `${spellId}.png`);
-	if (fs.existsSync(localPath)) {
-		return fs.readFileSync(localPath);
-	}
+	const cached = await readFileIfExists(localPath);
+	if (cached) return cached;
 	const slug = meta.spells.get(spellId)?.slug;
 	if (!slug) return null;
 	const urls = [
@@ -120,22 +151,36 @@ function escapeXml(str) {
 		.replace(/'/g, '&apos;');
 }
 
+function getRoundedMask(size, radius) {
+	const key = `${size}:${radius}`;
+	let mask = roundedMaskCache.get(key);
+	if (!mask) {
+		mask = Buffer.from(
+			`<svg width="${size}" height="${size}"><rect x="0" y="0" width="${size}" height="${size}" rx="${radius}" ry="${radius}" fill="#fff"/></svg>`,
+		);
+		roundedMaskCache.set(key, mask);
+	}
+	return mask;
+}
+
 async function roundedIcon(buf, size, radius) {
-	const mask = Buffer.from(
-		`<svg width="${size}" height="${size}"><rect x="0" y="0" width="${size}" height="${size}" rx="${radius}" ry="${radius}" fill="#fff"/></svg>`,
-	);
-	return sharp(buf)
+	const mask = getRoundedMask(size, radius);
+	const { data, info } = await sharp(buf)
+		.ensureAlpha()
 		.resize(size, size, { fit: 'cover' })
 		.composite([{ input: mask, blend: 'dest-in' }])
-		.png()
-		.toBuffer();
+		.raw()
+		.toBuffer({ resolveWithObject: true });
+	return { input: data, raw: { width: info.width, height: info.height, channels: info.channels } };
 }
 
 async function containedIcon(buf, size) {
-	return sharp(buf)
+	const { data, info } = await sharp(buf)
+		.ensureAlpha()
 		.resize(size, size, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-		.png()
-		.toBuffer();
+		.raw()
+		.toBuffer({ resolveWithObject: true });
+	return { input: data, raw: { width: info.width, height: info.height, channels: info.channels } };
 }
 
 function fmtWpa(wpa) {
@@ -176,39 +221,62 @@ async function renderBuildCard(build) {
 		`<rect x="${RIGHT_X}" y="${TOP_Y}" width="${RIGHT_W}" height="${TOP_H}" rx="8" fill="#202225" stroke="#2f3136" stroke-width="1"/>`,
 		`<rect x="${PAD}" y="${BOT_Y}" width="${W - PAD * 2}" height="${BOT_H}" rx="8" fill="#202225" stroke="#2f3136" stroke-width="1"/>`,
 	];
-	const composites = [];
+
+	const runeIds = build.runes
+		? [
+			build.runes.primaryTree.id,
+			build.runes.keystone?.id,
+			...build.runes.primaryRunes.map((r) => r?.id),
+			build.runes.secondaryTree.id,
+			...build.runes.secondaryRunes.map((r) => r?.id),
+			...build.runes.shards.map((sh) => sh?.id),
+		].filter(Boolean)
+		: [];
+	const spellsList = (build.spells || []).slice(0, 2);
+	const bootsList = build.boots || [];
+	const steps = build.steps || [];
+	const allItemIds = [];
+	for (const b of bootsList) {
+		if (b?.id) allItemIds.push(b.id);
+	}
+	for (const st of steps) {
+		if (st.primary?.id) allItemIds.push(st.primary.id);
+		if (st.alt?.id) allItemIds.push(st.alt.id);
+	}
+
+	const runeBufMap = new Map();
+	const spellBufMap = new Map();
+	const itemBufMap = new Map();
+	await Promise.all([
+		...[...new Set(runeIds)].map(async (id) => {
+			const buf = await getRuneIconBuffer(meta, id);
+			if (buf) runeBufMap.set(id, buf);
+		}),
+		...[...new Set(spellsList.map((sp) => sp?.id).filter(Boolean))].map(async (id) => {
+			const buf = await getSpellIconBuffer(meta, id);
+			if (buf) spellBufMap.set(id, buf);
+		}),
+		...[...new Set(allItemIds)].map(async (id) => {
+			const buf = await getItemIconBuffer(meta, id);
+			if (buf) itemBufMap.set(id, buf);
+		}),
+	]);
+
+	const compositeSpecs = [];
 
 	if (build.runes) {
 		const { primaryTree, secondaryTree, keystone, primaryRunes, secondaryRunes, shards } = build.runes;
-		const runeIds = [
-			primaryTree.id,
-			keystone?.id,
-			...primaryRunes.map((r) => r?.id),
-			secondaryTree.id,
-			...secondaryRunes.map((r) => r?.id),
-			...shards.map((sh) => sh?.id),
-		].filter(Boolean);
-
-		const runeBufMap = new Map();
-		await Promise.all(
-			[...new Set(runeIds)].map(async (id) => {
-				const buf = await getRuneIconBuffer(meta, id);
-				if (buf) runeBufMap.set(id, buf);
-			}),
-		);
 
 		const r1Cy = TOP_Y + 39;
 		const pTreeX = PAD + 24;
 		if (runeBufMap.has(primaryTree.id)) {
-			const icon = await containedIcon(runeBufMap.get(primaryTree.id), s(28));
-			composites.push({ input: icon, left: s(pTreeX - 14), top: s(r1Cy - 14) });
+			compositeSpecs.push({ kind: 'contained', buf: runeBufMap.get(primaryTree.id), size: s(28), left: s(pTreeX - 14), top: s(r1Cy - 14) });
 		}
 
 		const ksCx = PAD + 78;
 		svgParts.push(`<circle cx="${ksCx}" cy="${r1Cy}" r="31" fill="#18191c" stroke="${primaryColor}" stroke-width="2"/>`);
 		if (keystone && runeBufMap.has(keystone.id)) {
-			const icon = await containedIcon(runeBufMap.get(keystone.id), s(58));
-			composites.push({ input: icon, left: s(ksCx - 29), top: s(r1Cy - 29) });
+			compositeSpecs.push({ kind: 'contained', buf: runeBufMap.get(keystone.id), size: s(58), left: s(ksCx - 29), top: s(r1Cy - 29) });
 		}
 
 		svgParts.push(`<line x1="${PAD + 123}" y1="${r1Cy - 20}" x2="${PAD + 123}" y2="${r1Cy + 20}" stroke="#2f3136" stroke-width="1"/>`);
@@ -218,15 +286,13 @@ async function renderBuildCard(build) {
 			const cx = PAD + 160 + i * 62;
 			svgParts.push(`<circle cx="${cx}" cy="${r1Cy}" r="25" fill="#18191c" stroke="${r ? primaryColor : '#36393f'}" stroke-opacity="${r ? '0.55' : '1'}" stroke-width="1.4"/>`);
 			if (r && runeBufMap.has(r.id)) {
-				const icon = await roundedIcon(runeBufMap.get(r.id), s(44), s(22));
-				composites.push({ input: icon, left: s(cx - 22), top: s(r1Cy - 22) });
+				compositeSpecs.push({ kind: 'rounded', buf: runeBufMap.get(r.id), size: s(44), radius: s(22), left: s(cx - 22), top: s(r1Cy - 22) });
 			}
 		}
 
 		const r2Cy = TOP_Y + 99;
 		if (runeBufMap.has(secondaryTree.id)) {
-			const icon = await containedIcon(runeBufMap.get(secondaryTree.id), s(26));
-			composites.push({ input: icon, left: s(pTreeX - 13), top: s(r2Cy - 13) });
+			compositeSpecs.push({ kind: 'contained', buf: runeBufMap.get(secondaryTree.id), size: s(26), left: s(pTreeX - 13), top: s(r2Cy - 13) });
 		}
 
 		for (let i = 0; i < 2; i++) {
@@ -234,8 +300,7 @@ async function renderBuildCard(build) {
 			const cx = PAD + 78 + i * 54;
 			svgParts.push(`<circle cx="${cx}" cy="${r2Cy}" r="22" fill="#18191c" stroke="${r ? secondaryColor : '#36393f'}" stroke-opacity="${r ? '0.6' : '1'}" stroke-width="1.4"/>`);
 			if (r && runeBufMap.has(r.id)) {
-				const icon = await roundedIcon(runeBufMap.get(r.id), s(38), s(19));
-				composites.push({ input: icon, left: s(cx - 19), top: s(r2Cy - 19) });
+				compositeSpecs.push({ kind: 'rounded', buf: runeBufMap.get(r.id), size: s(38), radius: s(19), left: s(cx - 19), top: s(r2Cy - 19) });
 			}
 		}
 
@@ -246,8 +311,7 @@ async function renderBuildCard(build) {
 			const cx = PAD + 199 + i * 44;
 			svgParts.push(`<circle cx="${cx}" cy="${r2Cy}" r="17" fill="#18191c" stroke="#36393f" stroke-width="1.2"/>`);
 			if (sh && runeBufMap.has(sh.id)) {
-				const icon = await containedIcon(runeBufMap.get(sh.id), s(24));
-				composites.push({ input: icon, left: s(cx - 12), top: s(r2Cy - 12) });
+				compositeSpecs.push({ kind: 'contained', buf: runeBufMap.get(sh.id), size: s(24), left: s(cx - 12), top: s(r2Cy - 12) });
 			}
 		}
 	}
@@ -257,13 +321,13 @@ async function renderBuildCard(build) {
 		);
 	}
 
-	const spellBufs = await Promise.all((build.spells || []).slice(0, 2).map((sp) => getSpellIconBuffer(meta, sp.id)));
 	const spellX = RIGHT_X + 12;
-	for (let i = 0; i < spellBufs.length; i++) {
+	for (let i = 0; i < spellsList.length; i++) {
 		const sy = TOP_Y + 12 + i * 58;
 		svgParts.push(`<rect x="${spellX - 1}" y="${sy - 1}" width="52" height="52" rx="8" fill="#18191c" stroke="#36393f" stroke-width="1"/>`);
-		if (spellBufs[i]) {
-			composites.push({ input: await roundedIcon(spellBufs[i], s(50), s(7)), left: s(spellX), top: s(sy) });
+		const spBuf = spellBufMap.get(spellsList[i].id);
+		if (spBuf) {
+			compositeSpecs.push({ kind: 'rounded', buf: spBuf, size: s(50), radius: s(7), left: s(spellX), top: s(sy) });
 		}
 	}
 
@@ -274,23 +338,23 @@ async function renderBuildCard(build) {
 
 	const bootsAreaX = divX + 8;
 	const bootsAreaW = RIGHT_X + RIGHT_W - 8 - bootsAreaX;
-	const bootBufs = await Promise.all((build.boots || []).map((b) => getItemIconBuffer(meta, b.id)));
 
-	if (build.boots.length === 1) {
+	if (bootsList.length === 1) {
 		const bSize = 68;
 		const bx = bootsAreaX + Math.round((bootsAreaW - bSize) / 2);
 		const by = TOP_Y + 20;
 		svgParts.push(`<rect x="${bx - 1}" y="${by - 1}" width="${bSize + 2}" height="${bSize + 2}" rx="9" fill="#18191c" stroke="#36393f" stroke-width="1.2"/>`);
-		if (bootBufs[0]) {
-			composites.push({ input: await roundedIcon(bootBufs[0], s(bSize), s(8)), left: s(bx), top: s(by) });
+		const bootBuf = itemBufMap.get(bootsList[0].id);
+		if (bootBuf) {
+			compositeSpecs.push({ kind: 'rounded', buf: bootBuf, size: s(bSize), radius: s(8), left: s(bx), top: s(by) });
 		}
-		if (build.boots[0].wpa !== null) {
+		if (bootsList[0].wpa !== null) {
 			svgParts.push(
-				`<text x="${bx + Math.round(bSize / 2)}" y="${by + bSize + 19}" text-anchor="middle" fill="${wpaColor(build.boots[0].wpa)}" font-family="${FONT_STACK}" font-size="13" font-weight="600">${escapeXml(fmtWpa(build.boots[0].wpa))}</text>`,
+				`<text x="${bx + Math.round(bSize / 2)}" y="${by + bSize + 19}" text-anchor="middle" fill="${wpaColor(bootsList[0].wpa)}" font-family="${FONT_STACK}" font-size="13" font-weight="600">${escapeXml(fmtWpa(bootsList[0].wpa))}</text>`,
 			);
 		}
 	}
-	else if (build.boots.length === 2) {
+	else if (bootsList.length === 2) {
 		const bSize = 60;
 		const pairGap = 16;
 		const startX = bootsAreaX + Math.round((bootsAreaW - (bSize * 2 + pairGap)) / 2);
@@ -298,25 +362,27 @@ async function renderBuildCard(build) {
 		for (let i = 0; i < 2; i++) {
 			const bx = startX + i * (bSize + pairGap);
 			svgParts.push(`<rect x="${bx - 1}" y="${by - 1}" width="${bSize + 2}" height="${bSize + 2}" rx="8" fill="#18191c" stroke="#36393f" stroke-width="1.2"/>`);
-			if (bootBufs[i]) {
-				composites.push({ input: await roundedIcon(bootBufs[i], s(bSize), s(7)), left: s(bx), top: s(by) });
+			const bootBuf = itemBufMap.get(bootsList[i].id);
+			if (bootBuf) {
+				compositeSpecs.push({ kind: 'rounded', buf: bootBuf, size: s(bSize), radius: s(7), left: s(bx), top: s(by) });
 			}
 		}
 		svgParts.push(
 			`<text x="${startX + bSize + Math.round(pairGap / 2)}" y="${by + Math.round(bSize / 2) + 5}" text-anchor="middle" fill="#6d7278" font-family="${FONT_STACK}" font-size="15" font-weight="600">/</text>`,
 		);
 	}
-	else if (build.boots.length >= 3) {
+	else if (bootsList.length >= 3) {
 		const pSize = 54;
 		const px = bootsAreaX + 16;
 		const py = TOP_Y + 14;
 		svgParts.push(`<rect x="${px - 1}" y="${py - 1}" width="${pSize + 2}" height="${pSize + 2}" rx="8" fill="#18191c" stroke="#454950" stroke-width="1.2"/>`);
-		if (bootBufs[0]) {
-			composites.push({ input: await roundedIcon(bootBufs[0], s(pSize), s(7)), left: s(px), top: s(py) });
+		const boot0 = itemBufMap.get(bootsList[0].id);
+		if (boot0) {
+			compositeSpecs.push({ kind: 'rounded', buf: boot0, size: s(pSize), radius: s(7), left: s(px), top: s(py) });
 		}
-		if (build.boots[0].wpa !== null) {
+		if (bootsList[0].wpa !== null) {
 			svgParts.push(
-				`<text x="${px + pSize + 12}" y="${py + 32}" fill="${wpaColor(build.boots[0].wpa)}" font-family="${FONT_STACK}" font-size="13" font-weight="600">${escapeXml(fmtWpa(build.boots[0].wpa))}</text>`,
+				`<text x="${px + pSize + 12}" y="${py + 32}" fill="${wpaColor(bootsList[0].wpa)}" font-family="${FONT_STACK}" font-size="13" font-weight="600">${escapeXml(fmtWpa(bootsList[0].wpa))}</text>`,
 			);
 		}
 
@@ -327,8 +393,9 @@ async function renderBuildCard(build) {
 		for (let i = 1; i <= 2; i++) {
 			const sx = sStartX + (i - 1) * (sSize + sGap);
 			svgParts.push(`<rect x="${sx - 1}" y="${sy - 1}" width="${sSize + 2}" height="${sSize + 2}" rx="7" fill="#18191c" stroke="#36393f" stroke-width="1"/>`);
-			if (bootBufs[i]) {
-				composites.push({ input: await roundedIcon(bootBufs[i], s(sSize), s(6)), left: s(sx), top: s(sy) });
+			const bootBuf = itemBufMap.get(bootsList[i].id);
+			if (bootBuf) {
+				compositeSpecs.push({ kind: 'rounded', buf: bootBuf, size: s(sSize), radius: s(6), left: s(sx), top: s(sy) });
 			}
 		}
 		svgParts.push(
@@ -336,21 +403,7 @@ async function renderBuildCard(build) {
 		);
 	}
 
-	const steps = build.steps || [];
 	if (steps.length > 0) {
-		const allStepIds = [];
-		for (const st of steps) {
-			if (st.primary) allStepIds.push(st.primary.id);
-			if (st.alt) allStepIds.push(st.alt.id);
-		}
-		const itemBufMap = new Map();
-		await Promise.all(
-			[...new Set(allStepIds)].map(async (id) => {
-				const buf = await getItemIconBuffer(meta, id);
-				if (buf) itemBufMap.set(id, buf);
-			}),
-		);
-
 		const CORE_SZ = 58;
 		const ALT_SZ = 46;
 		const START_SZ = 44;
@@ -394,7 +447,7 @@ async function renderBuildCard(build) {
 
 				svgParts.push(`<rect x="${pX - 1}" y="${pY - 1}" width="${pSz + 2}" height="${pSz + 2}" rx="8" fill="#18191c" stroke="#36393f" stroke-width="1.2"/>`);
 				if (st.primary && itemBufMap.has(st.primary.id)) {
-					composites.push({ input: await roundedIcon(itemBufMap.get(st.primary.id), s(pSz), s(7)), left: s(pX), top: s(pY) });
+					compositeSpecs.push({ kind: 'rounded', buf: itemBufMap.get(st.primary.id), size: s(pSz), radius: s(7), left: s(pX), top: s(pY) });
 				}
 				svgParts.push(
 					`<text x="${pX + Math.round(pSz / 2)}" y="${wpaY}" text-anchor="middle" fill="${wpaColor(st.primary?.wpa)}" font-family="${FONT_STACK}" font-size="11.5" font-weight="600">${escapeXml(fmtWpa(st.primary?.wpa))}</text>`,
@@ -406,7 +459,7 @@ async function renderBuildCard(build) {
 
 				svgParts.push(`<rect x="${aX - 1}" y="${aY - 1}" width="${aSz + 2}" height="${aSz + 2}" rx="7" fill="#18191c" stroke="#36393f" stroke-width="1"/>`);
 				if (itemBufMap.has(st.alt.id)) {
-					composites.push({ input: await roundedIcon(itemBufMap.get(st.alt.id), s(aSz), s(6)), left: s(aX), top: s(aY) });
+					compositeSpecs.push({ kind: 'rounded', buf: itemBufMap.get(st.alt.id), size: s(aSz), radius: s(6), left: s(aX), top: s(aY) });
 				}
 				svgParts.push(
 					`<text x="${aX + Math.round(aSz / 2)}" y="${wpaY}" text-anchor="middle" fill="${wpaColor(st.alt.wpa)}" font-family="${FONT_STACK}" font-size="11" font-weight="600">${escapeXml(fmtWpa(st.alt.wpa))}</text>`,
@@ -417,7 +470,7 @@ async function renderBuildCard(build) {
 				const pY = rowCy - Math.round(pSz / 2);
 				svgParts.push(`<rect x="${pX - 1}" y="${pY - 1}" width="${pSz + 2}" height="${pSz + 2}" rx="8" fill="#18191c" stroke="#36393f" stroke-width="1.2"/>`);
 				if (st.primary && itemBufMap.has(st.primary.id)) {
-					composites.push({ input: await roundedIcon(itemBufMap.get(st.primary.id), s(pSz), s(7)), left: s(pX), top: s(pY) });
+					compositeSpecs.push({ kind: 'rounded', buf: itemBufMap.get(st.primary.id), size: s(pSz), radius: s(7), left: s(pX), top: s(pY) });
 				}
 				svgParts.push(
 					`<text x="${centerX}" y="${wpaY}" text-anchor="middle" fill="${wpaColor(st.primary?.wpa)}" font-family="${FONT_STACK}" font-size="11.5" font-weight="600">${escapeXml(fmtWpa(st.primary?.wpa))}</text>`,
@@ -445,10 +498,21 @@ async function renderBuildCard(build) {
 		`<svg xmlns="http://www.w3.org/2000/svg" width="${s(W)}" height="${s(H)}" viewBox="0 0 ${W} ${H}">${svgParts.join('')}</svg>`,
 	);
 
-	return sharp(baseSvg)
-		.composite(composites)
-		.png({ compressionLevel: 6 })
-		.toBuffer();
+	return withRenderSlot(async () => {
+		const composites = await Promise.all(
+			compositeSpecs.map(async (spec) => {
+				const rendered = spec.kind === 'rounded'
+					? await roundedIcon(spec.buf, spec.size, spec.radius)
+					: await containedIcon(spec.buf, spec.size);
+				return { ...rendered, left: spec.left, top: spec.top };
+			}),
+		);
+
+		return sharp(baseSvg)
+			.composite(composites)
+			.webp({ quality: 88, effort: 2 })
+			.toBuffer();
+	});
 }
 
 function buildEmbedFields(build) {
@@ -489,10 +553,18 @@ async function formatBuildReply(build) {
 	const cardKey = `${build.champion.value}|${build.role.id}|${build.patch}|${build.steps.length}`;
 	let cardBuffer = getCachedCard(cardKey);
 	if (!cardBuffer) {
-		cardBuffer = await renderBuildCard(build);
-		setCachedCard(cardKey, cardBuffer);
+		let pending = cardPromises.get(cardKey);
+		if (!pending) {
+			pending = renderBuildCard(build).then((buf) => {
+				setCachedCard(cardKey, buf);
+				return buf;
+			});
+			cardPromises.set(cardKey, pending);
+			pending.finally(() => cardPromises.delete(cardKey)).catch(() => {});
+		}
+		cardBuffer = await pending;
 	}
-	const files = [new AttachmentBuilder(cardBuffer, { name: 'build.png' })];
+	const files = [new AttachmentBuilder(cardBuffer, { name: 'build.webp' })];
 
 	const keystonePath = getKeystoneAssetPath(build.runes?.keystone?.id);
 	if (keystonePath) {
@@ -512,7 +584,7 @@ async function formatBuildReply(build) {
 			url: build.coachlessUrl,
 		})
 		.setThumbnail(build.championIconUrl)
-		.setImage('attachment://build.png')
+		.setImage('attachment://build.webp')
 		.setFooter({ text: footerParts.join(' · ') });
 
 	if (fields.length > 0) {

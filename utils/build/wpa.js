@@ -19,19 +19,49 @@ const {
 const METADATA_TTL_MS = 60 * 60 * 1000;
 const MERAKI_TTL_MS = 12 * 60 * 60 * 1000;
 const BUILD_CACHE_TTL_MS = 20 * 60 * 1000;
+const MAIN_ROLE_TTL_MS = 60 * 60 * 1000;
 const MAX_BUILD_CACHE = 50;
 
 let metadataCache = null;
 let metadataPromise = null;
 let merakiRatesCache = null;
 const buildCache = new Map();
+const buildPromises = new Map();
+const mainRoleCache = new Map();
+
+function getBuildCache(key) {
+	const cached = buildCache.get(key);
+	if (!cached) return null;
+	if (Date.now() - cached.createdAt >= BUILD_CACHE_TTL_MS) {
+		buildCache.delete(key);
+		return null;
+	}
+	return cached.data;
+}
 
 function setBuildCache(key, data) {
-	if (buildCache.size >= MAX_BUILD_CACHE) {
+	if (buildCache.has(key)) {
+		buildCache.delete(key);
+	}
+	else if (buildCache.size >= MAX_BUILD_CACHE) {
 		const oldestKey = buildCache.keys().next().value;
 		buildCache.delete(oldestKey);
 	}
 	buildCache.set(key, { createdAt: Date.now(), data });
+}
+
+function getCachedMainRole(key) {
+	const entry = mainRoleCache.get(key);
+	if (!entry) return null;
+	if (Date.now() - entry.createdAt >= MAIN_ROLE_TTL_MS) {
+		mainRoleCache.delete(key);
+		return null;
+	}
+	return entry.roleId;
+}
+
+function setCachedMainRole(key, roleId) {
+	mainRoleCache.set(key, { createdAt: Date.now(), roleId });
 }
 
 function normalizeSearch(str) {
@@ -357,7 +387,7 @@ async function queryItems(commonFilters, itemType, itemSlots, opts = {}) {
 	}).catch(swallowUnlessRateLimit([]));
 }
 
-async function queryItemsWithRelax(commonFilters, itemType, itemSlots, opts = {}) {
+async function queryItemsWithRelaxMeta(commonFilters, itemType, itemSlots, opts = {}) {
 	const {
 		keystone = null,
 		starterId = null,
@@ -389,9 +419,26 @@ async function queryItemsWithRelax(commonFilters, itemType, itemSlots, opts = {}
 			includeSupportItems,
 			loadFirstEpicPurchase,
 		});
-		if (rows && rows.some((r) => !exclude || !exclude.has(r.itemId))) return rows;
+		if (rows && rows.some((r) => !exclude || !exclude.has(r.itemId))) {
+			return {
+				rows,
+				usedKeystone: ks !== null,
+				usedStarter: st !== null,
+				usedFirstLegendary: l1 !== null,
+			};
+		}
 	}
-	return [];
+	return {
+		rows: [],
+		usedKeystone: false,
+		usedStarter: false,
+		usedFirstLegendary: false,
+	};
+}
+
+async function queryItemsWithRelax(commonFilters, itemType, itemSlots, opts = {}) {
+	const { rows } = await queryItemsWithRelaxMeta(commonFilters, itemType, itemSlots, opts);
+	return rows;
 }
 
 function selectEarlyItem(meta, firstBackRows, starterId, leg1Id, leg2Id) {
@@ -623,189 +670,273 @@ async function fetchBuild(championInput, roleInput = 'all', options = {}) {
 	}
 
 	const fallbackItemsToAllRoles = Boolean(options.fallbackItemsToAllRoles);
-	const cacheKey = `${champion.value}|${requestedRole.id}|${meta.patch.label}|${fallbackItemsToAllRoles ? 1 : 0}`;
-	const cached = buildCache.get(cacheKey);
-	if (cached && Date.now() - cached.createdAt < BUILD_CACHE_TTL_MS) {
-		return cached.data;
-	}
+	const fallbackFlag = fallbackItemsToAllRoles ? 1 : 0;
+	const makeCacheKey = (rId) => `${champion.value}|${rId}|${meta.patch.label}|${fallbackFlag}`;
+	const requestedCacheKey = makeCacheKey(requestedRole.id);
+
+	const cachedRequested = getBuildCache(requestedCacheKey);
+	if (cachedRequested) return cachedRequested;
 
 	let roleId = requestedRole.id;
+	const mainRoleKey = `${champion.value}|${meta.patch.label}`;
 	if (roleId === 5) {
-		const probe = await apiPost('/ChampionWinprob/GetRecommendedBuilds', {
-			commonFilters: makeCommonFilters(meta.patch, champion, 5, TIERS_EMERALD_PLUS),
-		}).catch(swallowUnlessRateLimit(null));
-		if (probe && probe.role !== undefined && probe.role !== 5) {
-			roleId = probe.role;
+		const cachedMainRole = getCachedMainRole(mainRoleKey);
+		if (cachedMainRole !== null) {
+			roleId = cachedMainRole;
+			const cachedResolved = getBuildCache(makeCacheKey(roleId));
+			if (cachedResolved) {
+				setBuildCache(requestedCacheKey, cachedResolved);
+				return cachedResolved;
+			}
 		}
 	}
 
-	const role = ROLE_BY_ID.get(roleId) || requestedRole;
-	const notes = [];
-	let tierLabel = 'Emerald+';
-	let activeTiers = TIERS_EMERALD_PLUS;
-	let commonFilters = makeCommonFilters(meta.patch, champion, roleId, activeTiers);
-
-	let keystones = await apiPost('/Rune/GetKeystoneData', { commonFilters }).catch(swallowUnlessRateLimit([]));
-	let runeFilters = commonFilters;
-
-	if (!keystones || keystones.length === 0) {
-		activeTiers = TIERS_GOLD_PLUS;
-		tierLabel = 'Gold+';
-		commonFilters = makeCommonFilters(meta.patch, champion, roleId, activeTiers);
-		runeFilters = commonFilters;
-		keystones = await apiPost('/Rune/GetKeystoneData', { commonFilters }).catch(swallowUnlessRateLimit([]));
-		if (keystones && keystones.length > 0) {
-			notes.push('Low Emerald+ sample — widened to Gold+');
-		}
+	const dedupeKey = roleId !== 5 ? makeCacheKey(roleId) : requestedCacheKey;
+	if (buildPromises.has(dedupeKey)) {
+		return buildPromises.get(dedupeKey);
 	}
 
-	if (!keystones || keystones.length === 0) {
-		const allRoleFilters = makeCommonFilters(meta.patch, champion, 5, TIERS_GOLD_PLUS);
-		keystones = await apiPost('/Rune/GetKeystoneData', { commonFilters: allRoleFilters }).catch(swallowUnlessRateLimit([]));
-		runeFilters = allRoleFilters;
-		if (keystones && keystones.length > 0) {
-			notes.push(`No rune data for ${champion.name} ${role.label} — runes from All Roles`);
+	const pending = (async () => {
+		if (roleId === 5) {
+			const probe = await apiPost('/ChampionWinprob/GetRecommendedBuilds', {
+				commonFilters: makeCommonFilters(meta.patch, champion, 5, TIERS_EMERALD_PLUS),
+			}).catch(swallowUnlessRateLimit(null));
+			if (probe && probe.role !== undefined && probe.role !== 5) {
+				roleId = probe.role;
+				setCachedMainRole(mainRoleKey, roleId);
+				const cachedResolved = getBuildCache(makeCacheKey(roleId));
+				if (cachedResolved) {
+					setBuildCache(requestedCacheKey, cachedResolved);
+					return cachedResolved;
+				}
+			}
 		}
-	}
 
-	const bestKeystone = pickTopN(keystones, { minShare: 0.1, idKey: 'rune', count: 1 })[0] || null;
-	const ksId = bestKeystone?.rune ?? null;
+		const role = ROLE_BY_ID.get(roleId) || requestedRole;
+		const notes = [];
+		let tierLabel = 'Emerald+';
+		let activeTiers = TIERS_EMERALD_PLUS;
+		let commonFilters = makeCommonFilters(meta.patch, champion, roleId, activeTiers);
 
-	const goldFallbackFilters = activeTiers === TIERS_EMERALD_PLUS
-		? makeCommonFilters(meta.patch, champion, runeFilters.role, TIERS_GOLD_PLUS)
-		: null;
+		let keystones = await apiPost('/Rune/GetKeystoneData', { commonFilters }).catch(swallowUnlessRateLimit([]));
+		let runeFilters = commonFilters;
 
-	const [runesData, spells, starterRows] = await Promise.all([
-		bestKeystone ? fetchRunesForKeystone(meta, runeFilters, bestKeystone, goldFallbackFilters) : Promise.resolve(null),
-		fetchSpells(meta, commonFilters, roleId),
-		queryItemsWithRelax(commonFilters, 6, null, { keystone: ksId }),
-	]);
-
-	const starterRow = pickTopN(starterRows, { minShare: 0.1, count: 1 })[0] || null;
-	const starterId = starterRow?.itemId ?? null;
-
-	const pickedIds = new Set();
-	const isSupport = roleId === 4;
-
-	let itemFilters = commonFilters;
-	let [bootsRows, slot1Rows, firstBackRows] = await Promise.all([
-		queryItemsWithRelax(itemFilters, 2, null, { keystone: ksId, starterId }),
-		isSupport
-			? queryItemsWithRelax(itemFilters, 3, null, { keystone: ksId, starterId, includeSupportItems: true })
-			: queryItemsWithRelax(itemFilters, 1, [1], { keystone: ksId, starterId, includeSupportItems: true }),
-		queryItemsWithRelax(itemFilters, 4, null, { keystone: ksId, starterId, loadFirstEpicPurchase: true }),
-	]);
-
-	if (fallbackItemsToAllRoles && slot1Rows.length === 0 && roleId !== 5) {
-		itemFilters = makeCommonFilters(meta.patch, champion, 5, TIERS_GOLD_PLUS);
-		[bootsRows, slot1Rows, firstBackRows] = await Promise.all([
-			bootsRows.length ? Promise.resolve(bootsRows) : queryItemsWithRelax(itemFilters, 2, null, { keystone: ksId }),
-			queryItemsWithRelax(itemFilters, 1, [1], { keystone: ksId, includeSupportItems: true }),
-			firstBackRows.length ? Promise.resolve(firstBackRows) : queryItemsWithRelax(itemFilters, 4, null, { keystone: ksId, loadFirstEpicPurchase: true }),
-		]);
-		if (slot1Rows.length > 0) {
-			notes.push(`No ${role.label} item data — items from All Roles`);
+		if (!keystones || keystones.length === 0) {
+			activeTiers = TIERS_GOLD_PLUS;
+			tierLabel = 'Gold+';
+			commonFilters = makeCommonFilters(meta.patch, champion, roleId, activeTiers);
+			runeFilters = commonFilters;
+			keystones = await apiPost('/Rune/GetKeystoneData', { commonFilters }).catch(swallowUnlessRateLimit([]));
+			if (keystones && keystones.length > 0) {
+				notes.push('Low Emerald+ sample — widened to Gold+');
+			}
 		}
-	}
 
-	const boots = selectBoots(meta, bootsRows);
-	const slot1Row = pickTopN(slot1Rows, { minShare: isSupport ? 0.08 : 0.05, count: 1 })[0] || null;
-	const l1Id = slot1Row?.itemId ?? null;
-	if (l1Id) pickedIds.add(l1Id);
+		if (!keystones || keystones.length === 0) {
+			const allRoleFilters = makeCommonFilters(meta.patch, champion, 5, TIERS_GOLD_PLUS);
+			keystones = await apiPost('/Rune/GetKeystoneData', { commonFilters: allRoleFilters }).catch(swallowUnlessRateLimit([]));
+			runeFilters = allRoleFilters;
+			if (keystones && keystones.length > 0) {
+				notes.push(`No rune data for ${champion.name} ${role.label} — runes from All Roles`);
+			}
+		}
 
-	const slot2Rows = await queryItemsWithRelax(itemFilters, 1, [2], {
-		keystone: ksId,
-		starterId,
-		firstLegendaryId: l1Id,
-		exclude: pickedIds,
-	});
-	const slot2Row = pickTopN(slot2Rows, { minShare: 0.05, exclude: pickedIds, count: 1 })[0] || null;
-	const l2Id = slot2Row?.itemId ?? null;
-	if (l2Id) pickedIds.add(l2Id);
+		const bestKeystone = pickTopN(keystones, { minShare: 0.1, idKey: 'rune', count: 1 })[0] || null;
+		const ksId = bestKeystone?.rune ?? null;
 
-	const [slot3Rows, slot4Rows] = await Promise.all([
-		queryItemsWithRelax(itemFilters, 1, [3], {
-			keystone: ksId,
-			starterId,
-			firstLegendaryId: l1Id,
-			secondLegendaryId: l2Id,
-			exclude: pickedIds,
-		}),
-		queryItemsWithRelax(itemFilters, 1, [4, 5, 6], {
-			keystone: ksId,
-			starterId,
-			firstLegendaryId: l1Id,
-			secondLegendaryId: l2Id,
-			exclude: pickedIds,
-		}),
-	]);
+		const goldFallbackFilters = activeTiers === TIERS_EMERALD_PLUS
+			? makeCommonFilters(meta.patch, champion, runeFilters.role, TIERS_GOLD_PLUS)
+			: null;
 
-	const slot3Picks = pickTopN(slot3Rows, { minShare: 0.03, exclude: pickedIds, count: 2 });
-	if (slot3Picks[0]) pickedIds.add(slot3Picks[0].itemId);
-	const slot4Picks = pickTopN(slot4Rows, { minShare: 0.03, exclude: pickedIds, count: 2, z: 1.4 });
+		const isSupport = roleId === 4;
 
-	const mapItem = (row) => {
-		if (!row) return null;
-		return {
-			id: row.itemId,
-			name: meta.items.get(row.itemId)?.name || `Item ${row.itemId}`,
-			wpa: row.wpaOverall,
-			occurrence: row.occurrence,
+		const fetchItemChain = async () => {
+			const starterRows = await queryItemsWithRelax(commonFilters, 6, null, { keystone: ksId });
+			const starterRow = pickTopN(starterRows, { minShare: 0.1, count: 1 })[0] || null;
+			const starterId = starterRow?.itemId ?? null;
+
+			const pickedIds = new Set();
+			let itemFilters = commonFilters;
+			let [bootsRows, slot1Res, firstBackRows] = await Promise.all([
+				queryItemsWithRelax(itemFilters, 2, null, { keystone: ksId, starterId }),
+				isSupport
+					? queryItemsWithRelaxMeta(itemFilters, 3, null, { keystone: ksId, starterId, includeSupportItems: true })
+					: queryItemsWithRelaxMeta(itemFilters, 1, [1], { keystone: ksId, starterId, includeSupportItems: true }),
+				queryItemsWithRelax(itemFilters, 4, null, { keystone: ksId, starterId, loadFirstEpicPurchase: true }),
+			]);
+			let slot1Rows = slot1Res.rows;
+
+			if (fallbackItemsToAllRoles && slot1Rows.length === 0 && roleId !== 5) {
+				itemFilters = makeCommonFilters(meta.patch, champion, 5, TIERS_GOLD_PLUS);
+				[bootsRows, slot1Res, firstBackRows] = await Promise.all([
+					bootsRows.length ? Promise.resolve(bootsRows) : queryItemsWithRelax(itemFilters, 2, null, { keystone: ksId }),
+					queryItemsWithRelaxMeta(itemFilters, 1, [1], { keystone: ksId, includeSupportItems: true }),
+					firstBackRows.length ? Promise.resolve(firstBackRows) : queryItemsWithRelax(itemFilters, 4, null, { keystone: ksId, loadFirstEpicPurchase: true }),
+				]);
+				slot1Rows = slot1Res.rows;
+				if (slot1Rows.length > 0) {
+					notes.push(`No ${role.label} item data — items from All Roles`);
+				}
+			}
+
+			const boots = selectBoots(meta, bootsRows);
+			const slot1Row = pickTopN(slot1Rows, { minShare: isSupport ? 0.08 : 0.05, count: 1 })[0] || null;
+			const l1Id = slot1Row?.itemId ?? null;
+			if (l1Id) pickedIds.add(l1Id);
+
+			let effKsId = slot1Rows.length > 0 && !slot1Res.usedKeystone ? null : ksId;
+			let effStarterId = (slot1Rows.length > 0 && !slot1Res.usedStarter) || itemFilters !== commonFilters
+				? null
+				: starterId;
+
+			const slot2Res = await queryItemsWithRelaxMeta(itemFilters, 1, [2], {
+				keystone: effKsId,
+				starterId: effStarterId,
+				firstLegendaryId: l1Id,
+				exclude: pickedIds,
+			});
+			const slot2Rows = slot2Res.rows;
+			const slot2Row = pickTopN(slot2Rows, { minShare: 0.05, exclude: pickedIds, count: 1 })[0] || null;
+			const l2Id = slot2Row?.itemId ?? null;
+			if (l2Id) pickedIds.add(l2Id);
+
+			if (slot2Rows.length > 0) {
+				if (!slot2Res.usedKeystone) effKsId = null;
+				if (!slot2Res.usedStarter) effStarterId = null;
+			}
+			const effL1Id = slot2Rows.length > 0 && !slot2Res.usedFirstLegendary ? null : l1Id;
+
+			const [slot3Rows, slot4Rows] = await Promise.all([
+				queryItemsWithRelax(itemFilters, 1, [3], {
+					keystone: effKsId,
+					starterId: effStarterId,
+					firstLegendaryId: effL1Id,
+					secondLegendaryId: l2Id,
+					exclude: pickedIds,
+				}),
+				queryItemsWithRelax(itemFilters, 1, [4, 5, 6], {
+					keystone: effKsId,
+					starterId: effStarterId,
+					firstLegendaryId: effL1Id,
+					secondLegendaryId: l2Id,
+					exclude: pickedIds,
+				}),
+			]);
+
+			const slot3Picks = pickTopN(slot3Rows, { minShare: 0.03, exclude: pickedIds, count: 2 });
+			if (slot3Picks[0]) pickedIds.add(slot3Picks[0].itemId);
+			const slot4Picks = pickTopN(slot4Rows, { minShare: 0.03, exclude: pickedIds, count: 2, z: 1.4 });
+
+			return {
+				itemFilters,
+				starterRow,
+				starterId,
+				boots,
+				firstBackRows,
+				slot1Row,
+				slot2Row,
+				l1Id,
+				l2Id,
+				slot3Picks,
+				slot4Picks,
+			};
 		};
-	};
 
-	const usingAllRoleFallbackItems = itemFilters !== commonFilters;
-	const useSupportLayout = isSupport && !usingAllRoleFallbackItems;
-	const leg1ForEarly = useSupportLayout ? l2Id : l1Id;
-	const leg2ForEarly = useSupportLayout ? slot3Picks[0]?.itemId ?? null : l2Id;
-	const earlyRow = selectEarlyItem(meta, firstBackRows, starterId, leg1ForEarly, leg2ForEarly);
+		const [runesData, spells, itemChain] = await Promise.all([
+			bestKeystone ? fetchRunesForKeystone(meta, runeFilters, bestKeystone, goldFallbackFilters) : Promise.resolve(null),
+			fetchSpells(meta, commonFilters, roleId),
+			fetchItemChain(),
+		]);
 
-	const steps = [];
-	if (starterRow) {
-		steps.push({
-			label: earlyRow ? 'START + EARLY' : 'START',
-			primary: mapItem(starterRow),
-			alt: mapItem(earlyRow),
-			altJoin: '+',
-		});
+		const {
+			itemFilters,
+			starterRow,
+			starterId,
+			boots,
+			firstBackRows,
+			slot1Row,
+			slot2Row,
+			l1Id,
+			l2Id,
+			slot3Picks,
+			slot4Picks,
+		} = itemChain;
+
+		const mapItem = (row) => {
+			if (!row) return null;
+			return {
+				id: row.itemId,
+				name: meta.items.get(row.itemId)?.name || `Item ${row.itemId}`,
+				wpa: row.wpaOverall,
+				occurrence: row.occurrence,
+			};
+		};
+
+		const usingAllRoleFallbackItems = itemFilters !== commonFilters;
+		const useSupportLayout = isSupport && !usingAllRoleFallbackItems;
+		const leg1ForEarly = useSupportLayout ? l2Id : l1Id;
+		const leg2ForEarly = useSupportLayout ? slot3Picks[0]?.itemId ?? null : l2Id;
+		const earlyRow = selectEarlyItem(meta, firstBackRows, starterId, leg1ForEarly, leg2ForEarly);
+
+		const steps = [];
+		if (starterRow) {
+			steps.push({
+				label: earlyRow ? 'START + EARLY' : 'START',
+				primary: mapItem(starterRow),
+				alt: mapItem(earlyRow),
+				altJoin: '+',
+			});
+		}
+		if (useSupportLayout) {
+			if (slot1Row) steps.push({ label: 'QUEST', primary: mapItem(slot1Row), alt: null });
+			if (slot2Row) steps.push({ label: '1ST', primary: mapItem(slot2Row), alt: null });
+			if (slot3Picks.length) steps.push({ label: '2ND', primary: mapItem(slot3Picks[0]), alt: mapItem(slot3Picks[1]), altJoin: '/' });
+			if (slot4Picks.length) steps.push({ label: '3RD+', primary: mapItem(slot4Picks[0]), alt: mapItem(slot4Picks[1]), altJoin: '/' });
+		}
+		else {
+			if (slot1Row) steps.push({ label: '1ST', primary: mapItem(slot1Row), alt: null });
+			if (slot2Row) steps.push({ label: '2ND', primary: mapItem(slot2Row), alt: null });
+			if (slot3Picks.length) steps.push({ label: '3RD', primary: mapItem(slot3Picks[0]), alt: mapItem(slot3Picks[1]), altJoin: '/' });
+			if (slot4Picks.length) steps.push({ label: '4TH+', primary: mapItem(slot4Picks[0]), alt: mapItem(slot4Picks[1]), altJoin: '/' });
+		}
+
+		const urlParams = new URLSearchParams();
+		if (role.id !== 5) urlParams.set('role', role.key);
+		if (champion.form === 1) urlParams.set('form', 'rhaast');
+		if (champion.form === 3) urlParams.set('form', 'shadow');
+		const qs = urlParams.toString();
+		const coachlessUrl = `https://coachless.gg/builds/${champion.slug.toLowerCase()}${qs ? `?${qs}` : ''}`;
+
+		const result = {
+			champion,
+			role,
+			patch: meta.patch.label,
+			ddVersion: meta.ddVersion,
+			tierLabel,
+			notes,
+			coachlessUrl,
+			championIconUrl: `${DDRAGON_BASE}/cdn/${meta.ddVersion}/img/champion/${champion.slug}.png`,
+			runes: runesData,
+			spells,
+			boots,
+			steps,
+		};
+
+		setBuildCache(requestedCacheKey, result);
+		const resolvedCacheKey = makeCacheKey(role.id);
+		if (resolvedCacheKey !== requestedCacheKey) {
+			setBuildCache(resolvedCacheKey, result);
+		}
+		return result;
+	})();
+
+	buildPromises.set(dedupeKey, pending);
+	try {
+		return await pending;
 	}
-	if (useSupportLayout) {
-		if (slot1Row) steps.push({ label: 'QUEST', primary: mapItem(slot1Row), alt: null });
-		if (slot2Row) steps.push({ label: '1ST', primary: mapItem(slot2Row), alt: null });
-		if (slot3Picks.length) steps.push({ label: '2ND', primary: mapItem(slot3Picks[0]), alt: mapItem(slot3Picks[1]), altJoin: '/' });
-		if (slot4Picks.length) steps.push({ label: '3RD+', primary: mapItem(slot4Picks[0]), alt: mapItem(slot4Picks[1]), altJoin: '/' });
+	finally {
+		buildPromises.delete(dedupeKey);
 	}
-	else {
-		if (slot1Row) steps.push({ label: '1ST', primary: mapItem(slot1Row), alt: null });
-		if (slot2Row) steps.push({ label: '2ND', primary: mapItem(slot2Row), alt: null });
-		if (slot3Picks.length) steps.push({ label: '3RD', primary: mapItem(slot3Picks[0]), alt: mapItem(slot3Picks[1]), altJoin: '/' });
-		if (slot4Picks.length) steps.push({ label: '4TH+', primary: mapItem(slot4Picks[0]), alt: mapItem(slot4Picks[1]), altJoin: '/' });
-	}
-
-	const urlParams = new URLSearchParams();
-	if (role.id !== 5) urlParams.set('role', role.key);
-	if (champion.form === 1) urlParams.set('form', 'rhaast');
-	if (champion.form === 3) urlParams.set('form', 'shadow');
-	const qs = urlParams.toString();
-	const coachlessUrl = `https://coachless.gg/builds/${champion.slug.toLowerCase()}${qs ? `?${qs}` : ''}`;
-
-	const result = {
-		champion,
-		role,
-		patch: meta.patch.label,
-		ddVersion: meta.ddVersion,
-		tierLabel,
-		notes,
-		coachlessUrl,
-		championIconUrl: `${DDRAGON_BASE}/cdn/${meta.ddVersion}/img/champion/${champion.slug}.png`,
-		runes: runesData,
-		spells,
-		boots,
-		steps,
-	};
-
-	setBuildCache(cacheKey, result);
-	return result;
 }
 
 module.exports = {
