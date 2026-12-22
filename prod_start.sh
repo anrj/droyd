@@ -15,4 +15,5 @@ node deploy-commands.js
 sleep 3
 
 echo "Starting the bot..."
-node index
+exec node index
+

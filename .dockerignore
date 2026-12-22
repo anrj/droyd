@@ -1,0 +1,10 @@
+.git
+.github
+.DS_Store
+node_modules
+config.json
+*.traineddata
+eslint.config.mjs
+skills
+utils/media/outputs/*
+!utils/media/outputs/.gitkeep

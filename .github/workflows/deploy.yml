@@ -1,0 +1,124 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci]')
+    runs-on: ubuntu-latest
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase image name
+        id: meta
+        run: echo "image_name=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (arm64)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ARM64 Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.image_name }}:latest
+            ghcr.io/${{ steps.meta.outputs.image_name }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy new container on VM
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_NAME: ${{ needs.build-and-push.outputs.image_name }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VM_CONFIG_PATH: ${{ secrets.VM_CONFIG_PATH }}
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_PORT || 22 }}
+          envs: IMAGE_NAME,GHCR_USER,GHCR_TOKEN,VM_CONFIG_PATH
+          script_stop: true
+          script: |
+            set -eu
+
+            IMAGE="ghcr.io/${IMAGE_NAME}:latest"
+            CONTAINER_NAME="droyd"
+            CONFIG_PATH="${VM_CONFIG_PATH:-$HOME/droyd/config.json}"
+            CACHE_VOLUME="droyd-build-cache"
+
+            if [ ! -f "$CONFIG_PATH" ]; then
+              echo "ERROR: config.json not found at $CONFIG_PATH"
+              exit 1
+            fi
+
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+            OLD_IMAGE_ID="$(docker inspect --format='{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+
+            echo "Pulling $IMAGE..."
+            docker pull "$IMAGE"
+            NEW_IMAGE_ID="$(docker image inspect --format='{{.Id}}' "$IMAGE")"
+
+            if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+              echo "Stopping and removing previous container..."
+              docker stop "$CONTAINER_NAME"
+              docker rm "$CONTAINER_NAME"
+            fi
+
+            echo "Starting new container..."
+            docker run -d \
+              --name "$CONTAINER_NAME" \
+              --restart unless-stopped \
+              -v "$CONFIG_PATH:/app/config.json:ro" \
+              -v "$CACHE_VOLUME:/app/utils/media/outputs/build-cache" \
+              "$IMAGE"
+
+            if [ -n "$OLD_IMAGE_ID" ] && [ "$OLD_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
+              echo "Removing previous image $OLD_IMAGE_ID..."
+              docker rmi "$OLD_IMAGE_ID" || true
+            fi
+            docker image prune -f
+
+            sleep 6
+            if ! docker ps --filter "name=^/${CONTAINER_NAME}$" --filter "status=running" --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+              echo "ERROR: Container failed to stay running. Recent logs:"
+              docker logs --tail 50 "$CONTAINER_NAME" || true
+              exit 1
+            fi
+            echo "Deploy succeeded!"
