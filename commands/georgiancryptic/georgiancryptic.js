@@ -13,6 +13,7 @@ const {
 	revealHint,
 	revealLetter,
 	submitGuess,
+	recordExistingSolve,
 	registerPuzzleMessage,
 	syncPuzzleMessages,
 	getScopeKey,
@@ -59,10 +60,57 @@ async function handleComponent(interaction) {
 
 		const existingSession = puzzleState.sessions?.[interaction.user.id];
 		if (existingSession?.progress?.solved) {
-			await interaction.reply({
-				embeds: [buildSolvedEmbed(puzzleState, existingSession)],
-				flags: MessageFlags.Ephemeral,
+			const fromPublicMessage = isNonEphemeralMessage(interaction.message);
+			if (fromPublicMessage) {
+				await interaction.deferUpdate();
+			}
+			else {
+				await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+			}
+
+			const displayName = interaction.member?.displayName || interaction.user.displayName || interaction.user.username;
+			const scopeKey = getScopeKey(interaction.guildId, interaction.channelId);
+			const recorded = await recordExistingSolve(puzzleId, interaction.user.id, displayName, scopeKey);
+			const freshState = recorded?.puzzleState || puzzleState;
+			const freshSession = recorded?.session || existingSession;
+			const addedToChat = Boolean(recorded?.newlyRecorded);
+
+			let excludeMessageId = null;
+			if (fromPublicMessage) {
+				try {
+					await interaction.editReply({
+						embeds: [buildPuzzleEmbed(freshState, scopeKey)],
+						components: buildPuzzleComponents(puzzleId),
+					});
+					excludeMessageId = interaction.message.id;
+				}
+				catch (editErr) {
+					console.error('[GEORGIAN CRYPTIC] Failed to update embed for existing solve:', editErr.message);
+				}
+			}
+
+			if (addedToChat || !excludeMessageId) {
+				await syncPuzzleMessages(interaction.client, freshState, scopeKey, {
+					excludeMessageId,
+					fallbackMessage: fromPublicMessage ? interaction.message : null,
+				});
+			}
+
+			const solvedEmbed = buildSolvedEmbed(freshState, freshSession, {
+				alreadySolved: true,
 			});
+
+			if (fromPublicMessage) {
+				await interaction.followUp({
+					embeds: [solvedEmbed],
+					flags: MessageFlags.Ephemeral,
+				});
+			}
+			else {
+				await interaction.editReply({
+					embeds: [solvedEmbed],
+				});
+			}
 			return;
 		}
 
@@ -243,7 +291,9 @@ async function handleComponent(interaction) {
 				}
 
 				await replyPrivate({
-					embeds: [buildSolvedEmbed(result.puzzleState, result.session)],
+					embeds: [buildSolvedEmbed(result.puzzleState, result.session, {
+						alreadySolved: result.alreadySolved,
+					})],
 				});
 				return;
 			}

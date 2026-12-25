@@ -16,6 +16,7 @@ const {
 	setGuildChannel,
 	disableGuildChannel,
 	getGuildConfig,
+	postDailyToGuild,
 } = require('../../utils/georgiancryptic');
 
 const SETUP_COLOR = 0xadd4ff;
@@ -40,6 +41,13 @@ async function buildSetupPayload(guildId, notice = null) {
 	if (enabled) {
 		lines.push('Status: **Enabled**');
 		lines.push(`Channel: <#${config.channelId}> (posts at midnight GET)`);
+		if (config.lastPostedAt && config.lastPostedDay) {
+			const postedTs = Math.floor(Date.parse(config.lastPostedAt) / 1000);
+			lines.push(`Last auto-post: \`${config.lastPostedDay}\` (<t:${postedTs}:R>)`);
+		}
+		if (config.lastError) {
+			lines.push(`Last auto-post error: \`${config.lastError}\``);
+		}
 	}
 	else {
 		lines.push('Status: **Disabled**');
@@ -69,6 +77,10 @@ async function buildSetupPayload(guildId, notice = null) {
 	if (enabled) {
 		components.push(
 			new ActionRowBuilder().addComponents(
+				new ButtonBuilder()
+					.setCustomId('georgiancryptic-setup:postnow')
+					.setLabel('Post today\'s puzzle now')
+					.setStyle(ButtonStyle.Primary),
 				new ButtonBuilder()
 					.setCustomId('georgiancryptic-setup:disable')
 					.setLabel('Disable daily posts')
@@ -127,7 +139,8 @@ module.exports = {
 			const channelId = interaction.values[0];
 			if (!channelId) return;
 
-			const botMember = interaction.guild?.members?.me;
+			const botMember = interaction.guild?.members?.me
+				|| await interaction.guild?.members?.fetchMe().catch(() => null);
 			if (botMember) {
 				const resolvedChannel = interaction.guild.channels.cache.get(channelId)
 					|| await interaction.guild.channels.fetch(channelId).catch(() => null);
@@ -152,6 +165,17 @@ module.exports = {
 					`Daily Georgian Cryptic set to <#${channelId}>. Use \`/georgiancryptic\` to post it manually anytime.`,
 				),
 			);
+			return;
+		}
+
+		if (action === 'postnow' && interaction.isButton()) {
+			await interaction.deferUpdate();
+			const config = await getGuildConfig(interaction.guildId);
+			const result = await postDailyToGuild(interaction.client, interaction.guildId, { force: true });
+			const notice = result.ok
+				? `Posted today's puzzle to <#${config?.channelId}>.`
+				: `Failed to post: ${result.error}`;
+			await interaction.editReply(await buildSetupPayload(interaction.guildId, notice));
 			return;
 		}
 

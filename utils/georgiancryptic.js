@@ -68,6 +68,8 @@ let loadPromise = null;
 let saveQueue = Promise.resolve();
 let dailyCache = null;
 let schedulerTimer = null;
+let schedulerInterval = null;
+let checkInFlight = null;
 const messageWebhooks = new Map();
 
 function defaultState() {
@@ -288,7 +290,7 @@ function formatHintsUsed(helpUsed) {
 }
 
 function getScopeKey(guildId, channelId) {
-	return guildId ? `guild:${guildId}` : `dm:${channelId}`;
+	return channelId ? `channel:${channelId}` : `guild:${guildId}`;
 }
 
 function ensurePuzzleEntry(state, dailyData) {
@@ -476,16 +478,58 @@ async function revealLetter(puzzleId, userId, requestedPosition = null) {
 	return { puzzleState, session, position };
 }
 
+function recordSolverInScope(puzzleState, scopeKey, userId, displayName, progress) {
+	if (!puzzleState.solversByScope || typeof puzzleState.solversByScope !== 'object') {
+		puzzleState.solversByScope = {};
+	}
+	if (!Array.isArray(puzzleState.solversByScope[scopeKey])) {
+		puzzleState.solversByScope[scopeKey] = [];
+	}
+
+	const solvers = puzzleState.solversByScope[scopeKey];
+	if (solvers.some((s) => s.userId === userId)) {
+		return false;
+	}
+
+	solvers.push({
+		userId,
+		displayName,
+		helpUsed: progress?.help_used || 0,
+		wrongGuesses: progress?.wrong_guesses || 0,
+		solvedAt: progress?.solved_at || new Date().toISOString(),
+	});
+	return true;
+}
+
+async function recordExistingSolve(puzzleId, userId, displayName, scopeKey) {
+	const puzzleState = await getPuzzleState(puzzleId);
+	if (!puzzleState) return null;
+
+	const session = puzzleState.sessions?.[userId];
+	if (!session?.progress?.solved) return null;
+
+	const newlyRecorded = recordSolverInScope(puzzleState, scopeKey, userId, displayName, session.progress);
+	if (newlyRecorded) {
+		await saveState();
+	}
+
+	return { puzzleState, session, newlyRecorded };
+}
+
 async function submitGuess(puzzleId, userId, displayName, scopeKey, rawInput) {
 	const { puzzleState, session } = await ensurePlayerSession(puzzleId, userId);
 	const puzzle = puzzleState.puzzle;
 
 	if (session.progress?.solved) {
+		const newlyRecorded = recordSolverInScope(puzzleState, scopeKey, userId, displayName, session.progress);
+		if (newlyRecorded) {
+			await saveState();
+		}
 		return {
 			ok: true,
 			alreadySolved: true,
 			solved: true,
-			newlyRecorded: false,
+			newlyRecorded,
 			puzzleState,
 			session,
 		};
@@ -520,20 +564,7 @@ async function submitGuess(puzzleId, userId, displayName, scopeKey, rawInput) {
 	const solved = session.progress?.solved === true;
 
 	if (solved) {
-		if (!Array.isArray(puzzleState.solversByScope[scopeKey])) {
-			puzzleState.solversByScope[scopeKey] = [];
-		}
-		const solvers = puzzleState.solversByScope[scopeKey];
-		if (!solvers.some((s) => s.userId === userId)) {
-			solvers.push({
-				userId,
-				displayName,
-				helpUsed: session.progress.help_used || 0,
-				wrongGuesses: session.progress.wrong_guesses || 0,
-				solvedAt: session.progress.solved_at || new Date().toISOString(),
-			});
-			newlyRecorded = true;
-		}
+		newlyRecorded = recordSolverInScope(puzzleState, scopeKey, userId, displayName, session.progress);
 	}
 
 	await saveState();
@@ -635,7 +666,7 @@ function buildPuzzleComponents(puzzleId) {
 	return [row];
 }
 
-function buildSolvedEmbed(puzzleState, session) {
+function buildSolvedEmbed(puzzleState, session, { alreadySolved = false } = {}) {
 	const puzzle = puzzleState.puzzle;
 	const progress = session.progress || {};
 	const formattedAnswer = formatAnswerWithSpaces(progress.answer, puzzle);
@@ -651,7 +682,7 @@ function buildSolvedEmbed(puzzleState, session) {
 
 	const embed = new EmbedBuilder()
 		.setColor(SOLVED_COLOR)
-		.setTitle('🎉 ყოჩაღ! სწორად გამოიცანი!')
+		.setTitle(alreadySolved ? '✅ დღევანდელი უკვე გამოცნობილი გაქვს!' : '🎉 ყოჩაღ! სწორად გამოიცანი!')
 		.setDescription(lines.join('\n'));
 
 	if (progress.explanation) {
@@ -786,7 +817,7 @@ function buildGuessModal(puzzleState, session) {
 
 	const modal = new ModalBuilder()
 		.setCustomId(`georgiancryptic:modal:${puzzle.id}`)
-		.setTitle('ქართული შიფრაცია: პასუხი');
+		.setTitle('პასუხი');
 
 	const input = new TextInputBuilder()
 		.setCustomId('answer')
@@ -861,6 +892,9 @@ async function setGuildChannel(guildId, channelId) {
 	state.guilds[guildId] = {
 		channelId,
 		lastPostedDay: currentDay,
+		lastPostedAt: null,
+		lastError: null,
+		lastErrorAt: null,
 	};
 	await saveState();
 	return state.guilds[guildId];
@@ -879,45 +913,104 @@ async function getGuildConfig(guildId) {
 	return state.guilds[guildId] || null;
 }
 
+async function sendDailyToChannel(client, guildId, channelId, puzzleState) {
+	const scopeKey = getScopeKey(guildId, channelId);
+	const embed = buildPuzzleEmbed(puzzleState, scopeKey);
+	const components = buildPuzzleComponents(puzzleState.puzzle.id);
+
+	const sent = await client.rest.post(Routes.channelMessages(channelId), {
+		body: {
+			embeds: [embed.toJSON()],
+			components: components.map((c) => c.toJSON()),
+		},
+	});
+
+	await registerPuzzleMessage(puzzleState.puzzle.id, {
+		guildId,
+		channelId,
+		messageId: sent.id,
+	});
+
+	return sent;
+}
+
+async function postDailyToGuild(client, guildId, { force = false } = {}) {
+	const state = await loadState();
+	const config = state.guilds[guildId];
+	if (!config?.channelId) {
+		return { ok: false, error: 'Daily auto-post is not enabled for this server.' };
+	}
+
+	const dailyData = await getDailyPuzzle({ force: true });
+	if (!dailyData?.puzzle?.id || !dailyData?.day) {
+		return { ok: false, error: 'Today\'s puzzle isn\'t out yet.' };
+	}
+
+	if (!force && config.lastPostedDay === dailyData.day) {
+		return { ok: true, alreadyPosted: true, day: dailyData.day };
+	}
+
+	const puzzleState = ensurePuzzleEntry(state, dailyData);
+	try {
+		const sent = await sendDailyToChannel(client, guildId, config.channelId, puzzleState);
+		config.lastPostedDay = dailyData.day;
+		config.lastPostedAt = new Date().toISOString();
+		config.lastError = null;
+		config.lastErrorAt = null;
+		await saveState();
+		console.log(`[GEORGIAN CRYPTIC] Posted daily puzzle (${dailyData.day}) to guild ${guildId} channel ${config.channelId}`);
+		return { ok: true, alreadyPosted: false, day: dailyData.day, messageId: sent.id };
+	}
+	catch (err) {
+		const errMsg = err?.rawError?.message || err?.message || 'Unknown error';
+		config.lastError = errMsg;
+		config.lastErrorAt = new Date().toISOString();
+		await saveState();
+		console.error(`[GEORGIAN CRYPTIC] Failed to auto-post to guild ${guildId} channel ${config.channelId}:`, errMsg);
+		return { ok: false, error: errMsg };
+	}
+}
+
 async function postDailyToConfiguredGuilds(client, dailyData) {
-	if (!dailyData?.puzzle?.id || !dailyData?.day) return 0;
+	if (!dailyData?.puzzle?.id || !dailyData?.day) {
+		return { postedCount: 0, failedCount: 0 };
+	}
 
 	const state = await loadState();
 	const puzzleState = ensurePuzzleEntry(state, dailyData);
 	let postedCount = 0;
+	let failedCount = 0;
+	let stateChanged = false;
 
 	for (const [guildId, config] of Object.entries(state.guilds)) {
 		if (!config?.channelId) continue;
 		if (config.lastPostedDay === dailyData.day) continue;
 
 		try {
-			const channel = await client.channels.fetch(config.channelId);
-			if (!channel || !channel.isTextBased()) continue;
-
-			const scopeKey = getScopeKey(guildId, config.channelId);
-			const embed = buildPuzzleEmbed(puzzleState, scopeKey);
-			const components = buildPuzzleComponents(puzzleState.puzzle.id);
-
-			const sent = await channel.send({ embeds: [embed], components });
+			await sendDailyToChannel(client, guildId, config.channelId, puzzleState);
 			config.lastPostedDay = dailyData.day;
-			await registerPuzzleMessage(puzzleState.puzzle.id, {
-				guildId,
-				channelId: config.channelId,
-				messageId: sent.id,
-			});
+			config.lastPostedAt = new Date().toISOString();
+			config.lastError = null;
+			config.lastErrorAt = null;
 			postedCount++;
-			console.log(`[GEORGIAN CRYPTIC] Posted daily puzzle (${dailyData.day}) to guild ${guildId} channel ${config.channelId}`);
+			stateChanged = true;
+			console.log(`[GEORGIAN CRYPTIC] Auto-posted daily puzzle (${dailyData.day}) to guild ${guildId} channel ${config.channelId}`);
 		}
 		catch (err) {
-			console.error(`[GEORGIAN CRYPTIC] Failed to auto-post to guild ${guildId}:`, err.message);
+			const errMsg = err?.rawError?.message || err?.message || 'Unknown error';
+			config.lastError = errMsg;
+			config.lastErrorAt = new Date().toISOString();
+			failedCount++;
+			stateChanged = true;
+			console.error(`[GEORGIAN CRYPTIC] Failed to auto-post to guild ${guildId} channel ${config.channelId}:`, errMsg);
 		}
 	}
 
-	if (postedCount > 0) {
+	if (stateChanged) {
 		await saveState();
 	}
 
-	return postedCount;
+	return { postedCount, failedCount };
 }
 
 function startDailyScheduler(client) {
@@ -925,45 +1018,83 @@ function startDailyScheduler(client) {
 		clearTimeout(schedulerTimer);
 		schedulerTimer = null;
 	}
-
-	const MAX_TIMEOUT_MS = 6 * 60 * 60 * 1000;
-	const ROLLOVER_BUFFER_MS = 15_000;
-	const RETRY_DELAY_MS = 60_000;
-
-	async function tick(retryCount = 0) {
-		try {
-			const daily = await getDailyPuzzle({ force: true });
-
-			if (daily?.puzzle?.id) {
-				await postDailyToConfiguredGuilds(client, daily);
-			}
-			else if (retryCount < 15) {
-				// New day rolled over but puzzle isn't published yet, retry in 1 minute
-				schedulerTimer = setTimeout(() => tick(retryCount + 1), RETRY_DELAY_MS);
-				return;
-			}
-
-			const rolloverMs = daily?.next_rollover_at ? Date.parse(daily.next_rollover_at) : 0;
-			let delayMs = MAX_TIMEOUT_MS;
-			if (rolloverMs && Number.isFinite(rolloverMs)) {
-				const untilRollover = (rolloverMs - Date.now()) + ROLLOVER_BUFFER_MS;
-				if (untilRollover > 0) {
-					delayMs = Math.min(untilRollover, MAX_TIMEOUT_MS);
-				}
-				else if (retryCount < 15) {
-					delayMs = RETRY_DELAY_MS;
-				}
-			}
-
-			schedulerTimer = setTimeout(() => tick(0), delayMs);
-		}
-		catch (err) {
-			console.error('[GEORGIAN CRYPTIC SCHEDULER]', err.message);
-			schedulerTimer = setTimeout(() => tick(retryCount + 1), 5 * 60 * 1000);
-		}
+	if (schedulerInterval) {
+		clearInterval(schedulerInterval);
+		schedulerInterval = null;
 	}
 
-	tick(0);
+	const HEARTBEAT_MS = 10 * 60 * 1000;
+	const ROLLOVER_BUFFER_MS = 15_000;
+	const RETRY_DELAY_MS = 2 * 60 * 1000;
+	const MAX_TIMEOUT_MS = 60 * 60 * 1000;
+
+	function scheduleNext(delayMs, retryCount = 0) {
+		if (schedulerTimer) clearTimeout(schedulerTimer);
+		const safeDelay = Math.max(5_000, Math.min(delayMs, MAX_TIMEOUT_MS));
+		schedulerTimer = setTimeout(() => {
+			void runCheck(retryCount);
+		}, safeDelay);
+	}
+
+	async function runCheck(retryCount = 0) {
+		if (checkInFlight) return checkInFlight;
+
+		checkInFlight = (async () => {
+			try {
+				const state = await loadState();
+				const guildCount = Object.keys(state.guilds).length;
+				const daily = await getDailyPuzzle({ force: true });
+
+				if (daily?.puzzle?.id) {
+					const { postedCount, failedCount } = await postDailyToConfiguredGuilds(client, daily);
+					if (postedCount > 0 || failedCount > 0) {
+						console.log(`[GEORGIAN CRYPTIC SCHEDULER] Day ${daily.day}: posted=${postedCount}, failed=${failedCount}`);
+					}
+					if (failedCount > 0 && retryCount < 15) {
+						scheduleNext(RETRY_DELAY_MS, retryCount + 1);
+						return;
+					}
+				}
+				else if (retryCount < 30) {
+					console.log(`[GEORGIAN CRYPTIC SCHEDULER] No puzzle published yet for ${daily?.day || 'today'}, retrying in 2m`);
+					scheduleNext(RETRY_DELAY_MS, retryCount + 1);
+					return;
+				}
+
+				const serverNowMs = daily?.server_now ? Date.parse(daily.server_now) : NaN;
+				const rolloverMs = daily?.next_rollover_at ? Date.parse(daily.next_rollover_at) : NaN;
+				const referenceNow = Number.isFinite(serverNowMs) ? serverNowMs : Date.now();
+
+				if (Number.isFinite(rolloverMs)) {
+					const untilRollover = (rolloverMs - referenceNow) + ROLLOVER_BUFFER_MS;
+					if (untilRollover > 0) {
+						const nextDelay = Math.min(untilRollover, MAX_TIMEOUT_MS);
+						console.log(`[GEORGIAN CRYPTIC SCHEDULER] Active (${guildCount} guild(s), day=${daily?.day}, next check in ${Math.round(nextDelay / 1000)}s)`);
+						scheduleNext(nextDelay, 0);
+						return;
+					}
+				}
+
+				scheduleNext(RETRY_DELAY_MS, retryCount + 1);
+			}
+			catch (err) {
+				console.error('[GEORGIAN CRYPTIC SCHEDULER]', err.message);
+				scheduleNext(5 * 60 * 1000, retryCount + 1);
+			}
+			finally {
+				checkInFlight = null;
+			}
+		})();
+
+		return checkInFlight;
+	}
+
+	// Periodic safety-net heartbeat in case timers drift or a rollover/network check was missed
+	schedulerInterval = setInterval(() => {
+		void runCheck(0);
+	}, HEARTBEAT_MS);
+
+	void runCheck(0);
 }
 
 module.exports = {
@@ -975,6 +1106,7 @@ module.exports = {
 	revealHint,
 	revealLetter,
 	submitGuess,
+	recordExistingSolve,
 	registerPuzzleMessage,
 	syncPuzzleMessages,
 	getScopeKey,
@@ -986,6 +1118,7 @@ module.exports = {
 	setGuildChannel,
 	disableGuildChannel,
 	getGuildConfig,
+	postDailyToGuild,
 	startDailyScheduler,
 	friendlyError,
 	formatGeorgianDate,
