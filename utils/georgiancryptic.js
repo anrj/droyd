@@ -1099,7 +1099,6 @@ async function runSchedulerCheck(retryCount = 0) {
 			const state = await loadState();
 			const guildCount = Object.keys(state.guilds).length;
 
-			// 0 configured guilds -> stay completely idle (0 Supabase requests)
 			if (guildCount === 0) {
 				console.log('[GEORGIAN CRYPTIC SCHEDULER] Idle (0 guilds configured)');
 				return;
@@ -1110,8 +1109,6 @@ async function runSchedulerCheck(retryCount = 0) {
 				? dailyCache.nextRolloverLocalMs + ROLLOVER_BUFFER_MS
 				: null;
 
-			// Local memory check: if we already have today's puzzle, rollover hasn't arrived,
-			// and no guild needs posting, sleep locally with 0 network requests.
 			if (
 				dailyCache?.puzzle?.id
 				&& cachedRolloverTarget
@@ -1132,7 +1129,6 @@ async function runSchedulerCheck(retryCount = 0) {
 				}
 
 				if (transientFailures > 0 && retryCount < TRANSIENT_BACKOFF_MS.length) {
-					// Retries Discord post using cached puzzle (0 extra Supabase requests)
 					scheduleSchedulerTick(TRANSIENT_BACKOFF_MS[retryCount], retryCount + 1);
 					return;
 				}
@@ -1157,7 +1153,6 @@ async function runSchedulerCheck(retryCount = 0) {
 				}
 			}
 
-			// Server returned a rollover time already in the past (clock/rollover lag)
 			if (retryCount < EMPTY_PUZZLE_BACKOFF_MS.length) {
 				scheduleSchedulerTick(EMPTY_PUZZLE_BACKOFF_MS[retryCount], retryCount + 1);
 			}
