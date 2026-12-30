@@ -22,7 +22,8 @@ const SUPABASE_KEY = process.env.GEORGIAN_CRYPTIC_SUPABASE_KEY || 'sb_publishabl
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const STATE_PATH = path.join(DATA_DIR, 'georgiancryptic.json');
 const MAX_STORED_PUZZLES = 14;
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const EMPTY_PUZZLE_TTL_MS = 5 * 60 * 1000;
+const PERMANENT_DISCORD_ERROR_CODES = new Set([10003, 10004, 50001, 50008, 50013]);
 
 const EMBED_COLOR = 0xadd4ff;
 const SOLVED_COLOR = 0xc9edcf;
@@ -67,8 +68,9 @@ let stateCache = null;
 let loadPromise = null;
 let saveQueue = Promise.resolve();
 let dailyCache = null;
+let dailyFetchInFlight = null;
+let schedulerClient = null;
 let schedulerTimer = null;
-let schedulerInterval = null;
 let checkInFlight = null;
 const messageWebhooks = new Map();
 
@@ -321,30 +323,58 @@ function ensurePuzzleEntry(state, dailyData) {
 	return entry;
 }
 
+function computeRolloverLocalMs(dailyData, fetchedAt) {
+	const rolloverMs = dailyData?.next_rollover_at ? Date.parse(dailyData.next_rollover_at) : NaN;
+	if (!Number.isFinite(rolloverMs)) return null;
+
+	const serverNowMs = dailyData?.server_now ? Date.parse(dailyData.server_now) : NaN;
+	if (Number.isFinite(serverNowMs)) {
+		return fetchedAt + (rolloverMs - serverNowMs);
+	}
+	return rolloverMs;
+}
+
 async function getDailyPuzzle({ force = false } = {}) {
 	const now = Date.now();
 	if (!force && dailyCache) {
-		const rolloverMs = dailyCache.next_rollover_at ? Date.parse(dailyCache.next_rollover_at) : 0;
-		const freshByTtl = (now - dailyCache.fetchedAt) < CACHE_TTL_MS;
-		const beforeRollover = !rolloverMs || now < rolloverMs;
-		if (freshByTtl && beforeRollover) {
+		const rolloverLocalMs = dailyCache.nextRolloverLocalMs;
+		const beforeRollover = !rolloverLocalMs || now < rolloverLocalMs;
+		if (dailyCache.puzzle?.id && beforeRollover) {
+			return dailyCache;
+		}
+		if (!dailyCache.puzzle?.id && (now - dailyCache.fetchedAt) < EMPTY_PUZZLE_TTL_MS) {
 			return dailyCache;
 		}
 	}
 
-	const data = await rpc('gc_get_daily');
-	dailyCache = {
-		...data,
-		fetchedAt: Date.now(),
-	};
-
-	if (data?.puzzle?.id) {
-		const state = await loadState();
-		ensurePuzzleEntry(state, data);
-		await saveState();
+	if (dailyFetchInFlight) {
+		return dailyFetchInFlight;
 	}
 
-	return dailyCache;
+	dailyFetchInFlight = (async () => {
+		try {
+			const data = await rpc('gc_get_daily');
+			const fetchedAt = Date.now();
+			dailyCache = {
+				...data,
+				fetchedAt,
+				nextRolloverLocalMs: computeRolloverLocalMs(data, fetchedAt),
+			};
+
+			if (data?.puzzle?.id) {
+				const state = await loadState();
+				ensurePuzzleEntry(state, data);
+				await saveState();
+			}
+
+			return dailyCache;
+		}
+		finally {
+			dailyFetchInFlight = null;
+		}
+	})();
+
+	return dailyFetchInFlight;
 }
 
 async function getPuzzleState(puzzleId) {
@@ -354,7 +384,7 @@ async function getPuzzleState(puzzleId) {
 	}
 
 	// Recover seamlessly if bot restarted without local state and user clicked today's embed
-	const daily = await getDailyPuzzle({ force: true });
+	const daily = await getDailyPuzzle();
 	if (daily?.puzzle?.id === puzzleId) {
 		return state.puzzles[puzzleId] || ensurePuzzleEntry(state, daily);
 	}
@@ -369,7 +399,7 @@ async function isPuzzleActive(puzzleState) {
 		return true;
 	}
 
-	const daily = await getDailyPuzzle({ force: true }).catch(() => null);
+	const daily = await getDailyPuzzle().catch(() => null);
 	return daily?.puzzle?.id === puzzleState.puzzle?.id;
 }
 
@@ -878,6 +908,12 @@ async function syncPuzzleMessages(client, puzzleState, scopeKey, { excludeMessag
 	}
 }
 
+function isPermanentDiscordError(err) {
+	const code = Number(err?.code ?? err?.rawError?.code);
+	const status = Number(err?.status);
+	return PERMANENT_DISCORD_ERROR_CODES.has(code) || status === 403 || status === 404;
+}
+
 async function setGuildChannel(guildId, channelId) {
 	const state = await loadState();
 	let currentDay = null;
@@ -893,10 +929,12 @@ async function setGuildChannel(guildId, channelId) {
 		channelId,
 		lastPostedDay: currentDay,
 		lastPostedAt: null,
+		failedDay: null,
 		lastError: null,
 		lastErrorAt: null,
 	};
 	await saveState();
+	wakeDailyScheduler();
 	return state.guilds[guildId];
 }
 
@@ -941,7 +979,7 @@ async function postDailyToGuild(client, guildId, { force = false } = {}) {
 		return { ok: false, error: 'Daily auto-post is not enabled for this server.' };
 	}
 
-	const dailyData = await getDailyPuzzle({ force: true });
+	const dailyData = await getDailyPuzzle();
 	if (!dailyData?.puzzle?.id || !dailyData?.day) {
 		return { ok: false, error: 'Today\'s puzzle isn\'t out yet.' };
 	}
@@ -955,6 +993,7 @@ async function postDailyToGuild(client, guildId, { force = false } = {}) {
 		const sent = await sendDailyToChannel(client, guildId, config.channelId, puzzleState);
 		config.lastPostedDay = dailyData.day;
 		config.lastPostedAt = new Date().toISOString();
+		config.failedDay = null;
 		config.lastError = null;
 		config.lastErrorAt = null;
 		await saveState();
@@ -973,23 +1012,26 @@ async function postDailyToGuild(client, guildId, { force = false } = {}) {
 
 async function postDailyToConfiguredGuilds(client, dailyData) {
 	if (!dailyData?.puzzle?.id || !dailyData?.day) {
-		return { postedCount: 0, failedCount: 0 };
+		return { postedCount: 0, transientFailures: 0, permanentFailures: 0 };
 	}
 
 	const state = await loadState();
 	const puzzleState = ensurePuzzleEntry(state, dailyData);
 	let postedCount = 0;
-	let failedCount = 0;
+	let transientFailures = 0;
+	let permanentFailures = 0;
 	let stateChanged = false;
 
 	for (const [guildId, config] of Object.entries(state.guilds)) {
 		if (!config?.channelId) continue;
 		if (config.lastPostedDay === dailyData.day) continue;
+		if (config.failedDay === dailyData.day) continue;
 
 		try {
 			await sendDailyToChannel(client, guildId, config.channelId, puzzleState);
 			config.lastPostedDay = dailyData.day;
 			config.lastPostedAt = new Date().toISOString();
+			config.failedDay = null;
 			config.lastError = null;
 			config.lastErrorAt = null;
 			postedCount++;
@@ -1000,8 +1042,15 @@ async function postDailyToConfiguredGuilds(client, dailyData) {
 			const errMsg = err?.rawError?.message || err?.message || 'Unknown error';
 			config.lastError = errMsg;
 			config.lastErrorAt = new Date().toISOString();
-			failedCount++;
 			stateChanged = true;
+
+			if (isPermanentDiscordError(err)) {
+				config.failedDay = dailyData.day;
+				permanentFailures++;
+			}
+			else {
+				transientFailures++;
+			}
 			console.error(`[GEORGIAN CRYPTIC] Failed to auto-post to guild ${guildId} channel ${config.channelId}:`, errMsg);
 		}
 	}
@@ -1010,91 +1059,132 @@ async function postDailyToConfiguredGuilds(client, dailyData) {
 		await saveState();
 	}
 
-	return { postedCount, failedCount };
+	return { postedCount, transientFailures, permanentFailures };
 }
 
-function startDailyScheduler(client) {
+function hasPendingGuildsForDay(state, day) {
+	if (!day) return true;
+	return Object.values(state.guilds).some(
+		(config) => config?.channelId && config.lastPostedDay !== day && config.failedDay !== day,
+	);
+}
+
+const ROLLOVER_BUFFER_MS = 15_000;
+const MAX_LOCAL_SLEEP_MS = 60 * 60 * 1000;
+const TRANSIENT_BACKOFF_MS = [5 * 60 * 1000, 15 * 60 * 1000, 60 * 60 * 1000];
+const EMPTY_PUZZLE_BACKOFF_MS = [5 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+
+function scheduleSchedulerTick(delayMs, retryCount = 0) {
 	if (schedulerTimer) {
 		clearTimeout(schedulerTimer);
 		schedulerTimer = null;
 	}
-	if (schedulerInterval) {
-		clearInterval(schedulerInterval);
-		schedulerInterval = null;
-	}
+	const safeDelay = Math.max(5_000, Math.min(delayMs, MAX_LOCAL_SLEEP_MS));
+	schedulerTimer = setTimeout(() => {
+		void runSchedulerCheck(retryCount);
+	}, safeDelay);
+}
 
-	const HEARTBEAT_MS = 10 * 60 * 1000;
-	const ROLLOVER_BUFFER_MS = 15_000;
-	const RETRY_DELAY_MS = 2 * 60 * 1000;
-	const MAX_TIMEOUT_MS = 60 * 60 * 1000;
+function wakeDailyScheduler() {
+	if (!schedulerClient) return;
+	scheduleSchedulerTick(5_000, 0);
+}
 
-	function scheduleNext(delayMs, retryCount = 0) {
-		if (schedulerTimer) clearTimeout(schedulerTimer);
-		const safeDelay = Math.max(5_000, Math.min(delayMs, MAX_TIMEOUT_MS));
-		schedulerTimer = setTimeout(() => {
-			void runCheck(retryCount);
-		}, safeDelay);
-	}
+async function runSchedulerCheck(retryCount = 0) {
+	if (!schedulerClient) return;
+	if (checkInFlight) return checkInFlight;
 
-	async function runCheck(retryCount = 0) {
-		if (checkInFlight) return checkInFlight;
+	checkInFlight = (async () => {
+		try {
+			const state = await loadState();
+			const guildCount = Object.keys(state.guilds).length;
 
-		checkInFlight = (async () => {
-			try {
-				const state = await loadState();
-				const guildCount = Object.keys(state.guilds).length;
-				const daily = await getDailyPuzzle({ force: true });
+			// 0 configured guilds -> stay completely idle (0 Supabase requests)
+			if (guildCount === 0) {
+				console.log('[GEORGIAN CRYPTIC SCHEDULER] Idle (0 guilds configured)');
+				return;
+			}
 
-				if (daily?.puzzle?.id) {
-					const { postedCount, failedCount } = await postDailyToConfiguredGuilds(client, daily);
-					if (postedCount > 0 || failedCount > 0) {
-						console.log(`[GEORGIAN CRYPTIC SCHEDULER] Day ${daily.day}: posted=${postedCount}, failed=${failedCount}`);
-					}
-					if (failedCount > 0 && retryCount < 15) {
-						scheduleNext(RETRY_DELAY_MS, retryCount + 1);
-						return;
-					}
+			const now = Date.now();
+			const cachedRolloverTarget = dailyCache?.nextRolloverLocalMs
+				? dailyCache.nextRolloverLocalMs + ROLLOVER_BUFFER_MS
+				: null;
+
+			// Local memory check: if we already have today's puzzle, rollover hasn't arrived,
+			// and no guild needs posting, sleep locally with 0 network requests.
+			if (
+				dailyCache?.puzzle?.id
+				&& cachedRolloverTarget
+				&& now < cachedRolloverTarget
+				&& !hasPendingGuildsForDay(state, dailyCache.day)
+			) {
+				scheduleSchedulerTick(cachedRolloverTarget - now, 0);
+				return;
+			}
+
+			const pastCachedRollover = Boolean(cachedRolloverTarget && now >= cachedRolloverTarget);
+			const daily = await getDailyPuzzle({ force: pastCachedRollover || !dailyCache?.puzzle?.id });
+
+			if (daily?.puzzle?.id) {
+				const { postedCount, transientFailures, permanentFailures } = await postDailyToConfiguredGuilds(schedulerClient, daily);
+				if (postedCount > 0 || transientFailures > 0 || permanentFailures > 0) {
+					console.log(`[GEORGIAN CRYPTIC SCHEDULER] Day ${daily.day}: posted=${postedCount}, transientFailures=${transientFailures}, permanentFailures=${permanentFailures}`);
 				}
-				else if (retryCount < 30) {
-					console.log(`[GEORGIAN CRYPTIC SCHEDULER] No puzzle published yet for ${daily?.day || 'today'}, retrying in 2m`);
-					scheduleNext(RETRY_DELAY_MS, retryCount + 1);
+
+				if (transientFailures > 0 && retryCount < TRANSIENT_BACKOFF_MS.length) {
+					// Retries Discord post using cached puzzle (0 extra Supabase requests)
+					scheduleSchedulerTick(TRANSIENT_BACKOFF_MS[retryCount], retryCount + 1);
 					return;
 				}
+			}
+			else if (retryCount < EMPTY_PUZZLE_BACKOFF_MS.length) {
+				const backoff = EMPTY_PUZZLE_BACKOFF_MS[retryCount];
+				console.log(`[GEORGIAN CRYPTIC SCHEDULER] No puzzle published yet for ${daily?.day || 'today'}, retrying in ${Math.round(backoff / 60000)}m`);
+				scheduleSchedulerTick(backoff, retryCount + 1);
+				return;
+			}
 
-				const serverNowMs = daily?.server_now ? Date.parse(daily.server_now) : NaN;
-				const rolloverMs = daily?.next_rollover_at ? Date.parse(daily.next_rollover_at) : NaN;
-				const referenceNow = Number.isFinite(serverNowMs) ? serverNowMs : Date.now();
+			const rolloverTarget = daily?.nextRolloverLocalMs
+				? daily.nextRolloverLocalMs + ROLLOVER_BUFFER_MS
+				: null;
 
-				if (Number.isFinite(rolloverMs)) {
-					const untilRollover = (rolloverMs - referenceNow) + ROLLOVER_BUFFER_MS;
-					if (untilRollover > 0) {
-						const nextDelay = Math.min(untilRollover, MAX_TIMEOUT_MS);
-						console.log(`[GEORGIAN CRYPTIC SCHEDULER] Active (${guildCount} guild(s), day=${daily?.day}, next check in ${Math.round(nextDelay / 1000)}s)`);
-						scheduleNext(nextDelay, 0);
-						return;
-					}
+			if (rolloverTarget) {
+				const untilRollover = rolloverTarget - Date.now();
+				if (untilRollover > 0) {
+					console.log(`[GEORGIAN CRYPTIC SCHEDULER] Armed (${guildCount} guild(s), day=${daily?.day}, rollover in ${Math.round(untilRollover / 60000)}m)`);
+					scheduleSchedulerTick(untilRollover, 0);
+					return;
 				}
+			}
 
-				scheduleNext(RETRY_DELAY_MS, retryCount + 1);
+			// Server returned a rollover time already in the past (clock/rollover lag)
+			if (retryCount < EMPTY_PUZZLE_BACKOFF_MS.length) {
+				scheduleSchedulerTick(EMPTY_PUZZLE_BACKOFF_MS[retryCount], retryCount + 1);
 			}
-			catch (err) {
-				console.error('[GEORGIAN CRYPTIC SCHEDULER]', err.message);
-				scheduleNext(5 * 60 * 1000, retryCount + 1);
+			else {
+				scheduleSchedulerTick(MAX_LOCAL_SLEEP_MS, 0);
 			}
-			finally {
-				checkInFlight = null;
-			}
-		})();
+		}
+		catch (err) {
+			console.error('[GEORGIAN CRYPTIC SCHEDULER]', err.message);
+			const backoff = TRANSIENT_BACKOFF_MS[Math.min(retryCount, TRANSIENT_BACKOFF_MS.length - 1)];
+			scheduleSchedulerTick(backoff, retryCount + 1);
+		}
+		finally {
+			checkInFlight = null;
+		}
+	})();
 
-		return checkInFlight;
+	return checkInFlight;
+}
+
+function startDailyScheduler(client) {
+	schedulerClient = client;
+	if (schedulerTimer) {
+		clearTimeout(schedulerTimer);
+		schedulerTimer = null;
 	}
-
-	// Periodic safety-net heartbeat in case timers drift or a rollover/network check was missed
-	schedulerInterval = setInterval(() => {
-		void runCheck(0);
-	}, HEARTBEAT_MS);
-
-	void runCheck(0);
+	void runSchedulerCheck(0);
 }
 
 module.exports = {
